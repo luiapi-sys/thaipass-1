@@ -887,9 +887,10 @@ const enrol = async (run: Run, code: string): Promise<string | undefined> => {
   return enrollmentFrom(again.lessons, again.enrollmentId);
 };
 
-const MAX_LESSON_CONCURRENCY = 10;
-const MAX_LESSON_RETRIES = 2;
+const MAX_LESSON_CONCURRENCY = 3;
+const MAX_LESSON_RETRIES = 3;
 const RETRY_BASE_DELAY_MS = 1000;
+const RATE_LIMIT_BASE_DELAY_MS = 5000;
 const NON_RETRYABLE_STATUS = new Set([401, 403]);
 
 const isRetryableError = (err: unknown): boolean => {
@@ -932,6 +933,7 @@ async function* withLessonRetry(
       return;
     }
     let retriedOnEvent = false;
+    let isRateLimited = false;
     try {
       for await (const ev of factory()) {
         if (
@@ -942,6 +944,7 @@ async function* withLessonRetry(
           !shouldStop()
         ) {
           retriedOnEvent = true;
+          isRateLimited = ev.status === 429;
           break;
         }
         yield ev;
@@ -961,8 +964,14 @@ async function* withLessonRetry(
       ) {
         throw err;
       }
+      const status =
+        (err as { status?: number; statusCode?: number }).status ??
+        (err as { statusCode?: number }).statusCode;
+      isRateLimited = status === 429;
     }
-    await abortableSleep(RETRY_BASE_DELAY_MS * 2 ** attempt, signal);
+    const base = isRateLimited ? RATE_LIMIT_BASE_DELAY_MS : RETRY_BASE_DELAY_MS;
+    const jitter = Math.floor(Math.random() * 500);
+    await abortableSleep(base * 2 ** attempt + jitter, signal);
   }
 }
 

@@ -529,6 +529,24 @@ const stampLesson = async function* stampLesson(
         );
         break;
       } catch (cause) {
+        if (
+          cause instanceof LmsError &&
+          cause.status === 429 &&
+          attempt < MAX_STAMP_RETRIES
+        ) {
+          wait =
+            RATE_LIMIT_BASE_DELAY_MS * 2 ** attempt +
+            Math.floor(Math.random() * 500);
+          if (run.deadline !== undefined && run.now() + wait >= run.deadline) {
+            run.paused = true;
+            return status;
+          }
+          await run.sleep(wait, run.signal);
+          if (run.signal?.aborted) {
+            return status;
+          }
+          continue;
+        }
         const maxAllowed = parseMaxAllowed(cause);
         if (maxAllowed === undefined || attempt === MAX_STAMP_RETRIES) {
           throw cause;

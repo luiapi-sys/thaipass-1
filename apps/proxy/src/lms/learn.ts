@@ -492,6 +492,8 @@ interface Playback {
 }
 
 // Stamps the seconds watched as the video would play; returns the status the LMS last reported.
+const RATE_LIMIT_BASE_DELAY_MS = 5000;
+
 const stampLesson = async function* stampLesson(
   run: Run,
   code: string,

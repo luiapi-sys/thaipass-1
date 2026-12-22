@@ -887,7 +887,7 @@ const enrol = async (run: Run, code: string): Promise<string | undefined> => {
   return enrollmentFrom(again.lessons, again.enrollmentId);
 };
 
-const MAX_LESSON_CONCURRENCY = 3;
+const MAX_LESSON_CONCURRENCY = 10;
 const MAX_LESSON_RETRIES = 3;
 const RETRY_BASE_DELAY_MS = 1000;
 const RATE_LIMIT_BASE_DELAY_MS = 5000;

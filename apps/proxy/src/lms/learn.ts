@@ -887,6 +887,150 @@ const enrol = async (run: Run, code: string): Promise<string | undefined> => {
   return enrollmentFrom(again.lessons, again.enrollmentId);
 };
 
+const MAX_LESSON_CONCURRENCY = 10;
+const MAX_LESSON_RETRIES = 2;
+const RETRY_BASE_DELAY_MS = 1000;
+const NON_RETRYABLE_STATUS = new Set([401, 403]);
+
+const isRetryableError = (err: unknown): boolean => {
+  if (!err || typeof err !== "object") {
+    return true;
+  }
+  if ((err as { name?: string }).name === "AbortError") {
+    return false;
+  }
+  const status =
+    (err as { status?: number; statusCode?: number }).status ??
+    (err as { statusCode?: number }).statusCode;
+  return status === undefined || !NON_RETRYABLE_STATUS.has(status);
+};
+
+const abortableSleep = (ms: number, signal?: AbortSignal): Promise<void> => {
+  if (signal?.aborted) {
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+};
+
+async function* withLessonRetry(
+  factory: () => AsyncGenerator<LearnEvent>,
+  signal?: AbortSignal,
+  shouldStop: () => boolean = () => false
+): AsyncGenerator<LearnEvent> {
+  for (let attempt = 0; attempt <= MAX_LESSON_RETRIES; attempt += 1) {
+    if (signal?.aborted || shouldStop()) {
+      return;
+    }
+    let retriedOnEvent = false;
+    try {
+      for await (const ev of factory()) {
+        if (
+          ev.event === "error" &&
+          !NON_RETRYABLE_STATUS.has(ev.status) &&
+          attempt < MAX_LESSON_RETRIES &&
+          !signal?.aborted &&
+          !shouldStop()
+        ) {
+          retriedOnEvent = true;
+          break;
+        }
+        yield ev;
+        if (signal?.aborted || shouldStop()) {
+          return;
+        }
+      }
+      if (!retriedOnEvent) {
+        return;
+      }
+    } catch (err) {
+      if (
+        attempt >= MAX_LESSON_RETRIES ||
+        signal?.aborted ||
+        shouldStop() ||
+        !isRetryableError(err)
+      ) {
+        throw err;
+      }
+    }
+    await abortableSleep(RETRY_BASE_DELAY_MS * 2 ** attempt, signal);
+  }
+}
+
+async function* runConcurrentGenerators<Item>(
+  items: readonly Item[],
+  concurrency: number,
+  factory: (item: Item) => AsyncGenerator<LearnEvent>,
+  shouldStop: () => boolean = () => false
+): AsyncGenerator<LearnEvent> {
+  type Poll = { id: number; res?: IteratorResult<LearnEvent>; err?: unknown };
+  const active = new Map<
+    number,
+    { gen: AsyncGenerator<LearnEvent>; pending: Promise<Poll> }
+  >();
+  let nextId = 0;
+  let cursor = 0;
+
+  const poll = (id: number, gen: AsyncGenerator<LearnEvent>): Promise<Poll> =>
+    gen.next().then(
+      (res) => ({ id, res }),
+      (err) => ({ id, err })
+    );
+
+  const fill = () => {
+    while (
+      active.size < concurrency &&
+      cursor < items.length &&
+      !shouldStop()
+    ) {
+      const id = nextId++;
+      const gen = factory(items[cursor++]);
+      active.set(id, { gen, pending: poll(id, gen) });
+    }
+  };
+
+  try {
+    fill();
+    while (active.size > 0) {
+      if (shouldStop()) {
+        break;
+      }
+      const { id, res, err } = await Promise.race(
+        Array.from(active.values(), (w) => w.pending)
+      );
+      const worker = active.get(id)!;
+      if (err !== undefined) {
+        active.delete(id);
+        throw err;
+      }
+      if (res!.done) {
+        active.delete(id);
+        fill();
+        continue;
+      }
+      yield res!.value;
+      if (shouldStop()) {
+        break;
+      }
+      worker.pending = poll(id, worker.gen);
+    }
+  } finally {
+    await Promise.allSettled(
+      Array.from(active.values(), (w) => w.gen.return(undefined))
+    );
+    active.clear();
+  }
+}
+
 // Learns every open video lesson of one course.
 const learnCourse = async function* learnCourse(
   run: Run,
@@ -931,12 +1075,18 @@ const learnCourse = async function* learnCourse(
     lessons: pending.length,
     title: titleOf(course),
   };
-  for (const { kind, lesson } of pending) {
-    if (limitReached(run)) {
-      return;
-    }
-    yield* learnLesson(run, code, enrollmentId ?? "", lesson, kind);
-  }
+  const shouldStop = () => Boolean(run.signal?.aborted || limitReached(run));
+  yield* runConcurrentGenerators(
+    pending,
+    MAX_LESSON_CONCURRENCY,
+    ({ kind, lesson }) =>
+      withLessonRetry(
+        () => learnLesson(run, code, enrollmentId ?? "", lesson, kind),
+        run.signal,
+        shouldStop
+      ),
+    shouldStop
+  );
 };
 
 const expEvent = async (

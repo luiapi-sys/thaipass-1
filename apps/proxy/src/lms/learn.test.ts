@@ -941,3 +941,40 @@ test("does not descend into arrays or past the search depth", () => {
   ).toBeUndefined();
   expect(findNumber({ a: { b: { exp: "5" } } }, ["exp"])).toBe(5);
 });
+
+test("clamps and retries when the LMS refuses video-stamp with Max allowed", async () => {
+  const baseUpstream = lmsUpstream();
+  let rejectedOnce = false;
+  upstream = (route, init) => {
+    if (route.endsWith("/video-stamp") && !rejectedOnce) {
+      const payload = JSON.parse(String(init?.body ?? "{}")) as {
+        watchedSeconds?: number;
+      };
+      if ((payload.watchedSeconds ?? 0) === 20) {
+        rejectedOnce = true;
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              code: "INVALID_DATA",
+              errorCode: "E01T00178",
+              message: "watchedSeconds exceeds allowed increment. Max allowed: 16",
+              statusCode: 400,
+              success: false,
+            }),
+            {
+              headers: { "content-type": "application/json" },
+              status: 400,
+            }
+          )
+        );
+      }
+    }
+    return baseUpstream(route, init);
+  };
+
+  const events = await collect({ cookie: COOKIE, sleep: NO_SLEEP });
+  expect(stampsSent().map((stamp) => stamp.watchedSeconds)).toEqual([
+    10, 20, 16, 25,
+  ]);
+  expect(doneOf(events).lessons).toBe(1);
+});

@@ -468,6 +468,24 @@ const started = (at: Attempt): LearnEvent => ({
 const messageOf = (cause: unknown): string =>
   cause instanceof Error ? cause.message : String(cause);
 
+const MAX_ALLOWED_PATTERN = /Max allowed:\s*(\d+)/iu;
+const MAX_STAMP_RETRIES = 3;
+const BAD_REQUEST = 400;
+
+const parseMaxAllowed = (cause: unknown): number | undefined => {
+  if (!(cause instanceof LmsError) || cause.status !== BAD_REQUEST) {
+    return undefined;
+  }
+  const match =
+    MAX_ALLOWED_PATTERN.exec(cause.message) ??
+    (cause.detail ? MAX_ALLOWED_PATTERN.exec(cause.detail) : null);
+  if (!match) {
+    return undefined;
+  }
+  const parsed = Number(match[1]);
+  return Number.isFinite(parsed) && parsed >= 0 ? Math.floor(parsed) : undefined;
+};
+
 interface Playback {
   readonly duration: number;
   readonly watched: number;
@@ -483,12 +501,13 @@ const stampLesson = async function* stampLesson(
   playback: Playback
 ): AsyncGenerator<LearnEvent, string | undefined> {
   const { duration, watched } = playback;
-  let previous = watched;
+  let cursor = watched;
   let progressId = content.lessonProgressId;
   let status: string | undefined;
   // oxlint-disable no-await-in-loop
-  for (const at of planStamps(duration, run.interval, watched)) {
-    const wait = ((at - previous) / run.pace) * MS_PER_S;
+  while (cursor < duration) {
+    let target = Math.min(duration, cursor + run.interval);
+    let wait = ((target - cursor) / run.pace) * MS_PER_S;
     if (run.deadline !== undefined && run.now() + wait >= run.deadline) {
       run.paused = true;
       return status;
@@ -497,24 +516,53 @@ const stampLesson = async function* stampLesson(
     if (run.signal?.aborted) {
       return status;
     }
-    const result = await stampVideo(
-      run.cookie,
-      code,
-      id,
-      stampBody(content, enrollmentId, at, duration, progressId),
-      run.signal
-    );
+
+    let result: Awaited<ReturnType<typeof stampVideo>> | undefined;
+    for (let attempt = 0; attempt <= MAX_STAMP_RETRIES; attempt += 1) {
+      try {
+        result = await stampVideo(
+          run.cookie,
+          code,
+          id,
+          stampBody(content, enrollmentId, target, duration, progressId),
+          run.signal
+        );
+        break;
+      } catch (cause) {
+        const maxAllowed = parseMaxAllowed(cause);
+        if (maxAllowed === undefined || attempt === MAX_STAMP_RETRIES) {
+          throw cause;
+        }
+        if (maxAllowed > cursor && maxAllowed < target) {
+          target = maxAllowed;
+          continue;
+        }
+        // Server clock/rate cap hasn't advanced enough yet: wait real-time delta + 1s buffer.
+        wait = Math.max(MS_PER_S, (target - cursor + 1) * MS_PER_S);
+        if (run.deadline !== undefined && run.now() + wait >= run.deadline) {
+          run.paused = true;
+          return status;
+        }
+        await run.sleep(wait, run.signal);
+        if (run.signal?.aborted) {
+          return status;
+        }
+      }
+    }
+    if (!result) {
+      return status;
+    }
     progressId = result.lessonProgressId ?? progressId;
     status = result.status ?? status;
     yield {
-      at,
+      at: target,
       code,
       duration,
       event: "stamp",
       lesson: id,
       status: status ?? null,
     };
-    previous = at;
+    cursor = target;
   }
   // oxlint-enable no-await-in-loop
   return status;
